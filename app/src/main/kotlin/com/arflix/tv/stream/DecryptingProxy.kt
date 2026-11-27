@@ -131,39 +131,99 @@ class DecryptingProxy(
         writeHead(out, if (partial) "206 Partial Content" else "200 OK", headers)
         if (headOnly) return
 
-        for (i in AdikEncFormat.chunksFor(header, start, end)) {
+        val range = AdikEncFormat.chunksFor(header, start, end)
+        noteRequestStart(range.first)
+        for (i in range) {
             val plain = plainChunk(i) ?: throw StreamBroken("chunk $i failed verification twice")
             val chunkStart = i.toLong() * header.chunkSize
             val from = (maxOf(start, chunkStart) - chunkStart).toInt()
             val to = (minOf(end, chunkStart + plain.size - 1) - chunkStart).toInt()
             out.write(plain, from, to - from + 1)
+            lastServed = i
             prefetch(i + 1)
         }
         out.flush()
     }
 
-    /** Decrypted chunk i, from cache or fetched (retries a bad chunk once; refreshes an expired URL once). */
+    // ---- read plan -------------------------------------------------------------------------
+    // One R2 request fetches a batch of consecutive chunks. Batches start at 1 chunk and double
+    // (1, 2, 4 … MAX_BATCH) while playback runs straight through; a seek resets to 1 so the
+    // picture comes back after a single small read, and bumps `generation` so queued prefetches
+    // for the old position are skipped. Each chunk is fetched once (in-flight de-duplication).
+
+    @Volatile private var lastServed = -1
+    @Volatile private var batch = 1
+    @Volatile private var generation = 0
+    private val inflight = HashMap<Int, java.util.concurrent.CountDownLatch>()
+
+    private fun noteRequestStart(first: Int) {
+        val sequential = lastServed >= 0 && (first == lastServed || first == lastServed + 1)
+        if (!sequential && lastServed >= 0) {
+            batch = 1
+            generation++
+        }
+    }
+
+    /** Decrypted chunk i: from cache, from a fetch already in flight, or by fetching a batch starting at i. */
     private fun plainChunk(i: Int): ByteArray? {
-        synchronized(cache) { cache[i] }?.let { return it }
         repeat(2) { attempt ->
-            try {
-                val p = AdikEncFormat.decryptChunk(ck, header, i, fetch(i))
-                synchronized(cache) { cache[i] = p }
-                return p
-            } catch (e: AEADBadTagException) {
-                warn("chunk $i failed verification (attempt ${attempt + 1})")
+            val wait: java.util.concurrent.CountDownLatch?
+            val claimed: IntRange?
+            synchronized(cache) {
+                cache[i]?.let { return it }
+                wait = inflight[i]
+                claimed = if (wait == null) claimBatch(i) else null
             }
+            if (wait != null) {
+                wait.await()
+                synchronized(cache) { cache[i] }?.let { return it }
+                return@repeat // the other fetch failed — try ourselves
+            }
+            try {
+                fetchBatch(claimed!!)
+            } catch (e: AEADBadTagException) {
+                warn("chunk batch ${claimed!!.first}..${claimed.last} failed verification (attempt ${attempt + 1})")
+                batch = 1
+            }
+            synchronized(cache) { cache[i] }?.let { return it }
         }
         return null
     }
 
+    /** Under the cache lock: reserve i and the following uncached, unclaimed chunks (up to `batch`). */
+    private fun claimBatch(i: Int): IntRange {
+        var last = i
+        while (last + 1 < header.chunkCount && last + 1 - i < batch &&
+            !cache.containsKey(last + 1) && !inflight.containsKey(last + 1)) last++
+        for (c in i..last) inflight[c] = java.util.concurrent.CountDownLatch(1)
+        return i..last
+    }
+
+    /** One ranged read for `chunks`, verify + decrypt each, cache them, release waiters. */
+    private fun fetchBatch(chunks: IntRange) {
+        try {
+            val off = AdikEncFormat.chunkOffset(header, chunks.first)
+            val len = (chunks.sumOf { AdikEncFormat.chunkCipherLen(header, it).toLong() }).toInt()
+            val blob = fetch(off, len)
+            var pos = 0
+            val plains = ArrayList<Pair<Int, ByteArray>>(chunks.count())
+            for (c in chunks) {
+                val n = AdikEncFormat.chunkCipherLen(header, c)
+                plains += c to AdikEncFormat.decryptChunk(ck, header, c, blob.copyOfRange(pos, pos + n))
+                pos += n
+            }
+            synchronized(cache) { plains.forEach { (c, p) -> cache[c] = p } }
+            batch = minOf(batch * 2, MAX_BATCH)
+        } finally {
+            synchronized(cache) { chunks.forEach { c -> inflight.remove(c)?.countDown() } }
+        }
+    }
+
     /**
-     * Ciphertext of chunk i. Transient network errors are retried (3 tries, short backoff); an expired
-     * URL is refreshed once. Anything that still fails becomes [StreamBroken].
+     * `len` ciphertext bytes at `off`. Transient network errors are retried (3 tries, short backoff);
+     * an expired URL is refreshed once. Anything that still fails becomes [StreamBroken].
      */
-    private fun fetch(i: Int): ByteArray {
-        val off = AdikEncFormat.chunkOffset(header, i)
-        val len = AdikEncFormat.chunkCipherLen(header, i)
+    private fun fetch(off: Long, len: Int): ByteArray {
         var refreshed = false
         var lastError: Exception? = null
         for (attempt in 0 until FETCH_TRIES) {
@@ -183,15 +243,28 @@ class DecryptingProxy(
                 Thread.sleep(BACKOFF_MS * (attempt + 1))
             }
         }
-        throw StreamBroken("chunk $i unreachable: ${lastError?.javaClass?.simpleName}")
+        throw StreamBroken("bytes at $off unreachable: ${lastError?.javaClass?.simpleName}")
     }
 
+    @Volatile private var prefetchQueued = false
+
+    /** Keep READ_AHEAD chunks ahead of the player warm, one batch at a time, on a single background thread. */
     private fun prefetch(from: Int) {
-        if (stopped) return
-        for (i in from until minOf(from + READ_AHEAD, header.chunkCount)) {
-            if (synchronized(cache) { cache.containsKey(i) }) continue
-            runCatching { prefetcher.execute { if (!stopped) runCatching { plainChunk(i) } } }
-        }
+        if (stopped || prefetchQueued) return
+        prefetchQueued = true
+        val gen = generation
+        runCatching {
+            prefetcher.execute {
+                prefetchQueued = false
+                var i = from
+                val end = minOf(from + READ_AHEAD, header.chunkCount)
+                while (!stopped && gen == generation && i < end) {
+                    val busy = synchronized(cache) { cache.containsKey(i) || inflight.containsKey(i) }
+                    if (!busy && runCatching { plainChunk(i) }.getOrNull() == null) return@execute
+                    i++
+                }
+            }
+        }.onFailure { prefetchQueued = false }
     }
 
     /** Logging must never throw from a proxy thread (e.g. android.util.Log is absent on the JVM). */
@@ -221,8 +294,11 @@ class DecryptingProxy(
 
     private companion object {
         const val TAG = "AdikStream"
-        const val CACHE_CHUNKS = 16
-        const val READ_AHEAD = 6
+        // 1 MiB chunks: ≤ 48 MB plaintext in RAM, ~32 MB (~2 min at 2 Mbps) kept ahead,
+        // the rest stays behind the play head for instant small rewinds.
+        const val CACHE_CHUNKS = 48
+        const val READ_AHEAD = 32
+        const val MAX_BATCH = 16
         const val FETCH_TRIES = 3
         const val BACKOFF_MS = 300L
     }
