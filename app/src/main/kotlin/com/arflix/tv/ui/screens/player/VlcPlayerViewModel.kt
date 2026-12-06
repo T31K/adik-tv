@@ -101,6 +101,9 @@ class VlcPlayerViewModel @Inject constructor(
     private val libVlc: LibVLC = LibVLC(context, vlcOptions(prefs))
     private val player: MediaPlayer = MediaPlayer(libVlc)
     private var attachedLayout: VLCVideoLayout? = null
+    /** View and video track parked by onBackground(), restored by onForeground(). */
+    private var backgroundLayout: VLCVideoLayout? = null
+    private var backgroundVideoTrack = -1
     private var started = false
     private var softwareRetryDone = false
     private var subtitleDefaultApplied = false
@@ -126,6 +129,7 @@ class VlcPlayerViewModel @Inject constructor(
 
     fun detach() {
         if (released) return
+        backgroundLayout = null
         if (attachedLayout != null) {
             player.detachViews()
             attachedLayout = null
@@ -301,11 +305,38 @@ class VlcPlayerViewModel @Inject constructor(
         pause()
         saveProgressAsync()
         playbackState.setPlaying(false)
+        // The TV destroys our video surface while we're in the background (a long
+        // pause lets the screensaver / panel power-saving kick in). If VLC stays bound
+        // to the dead surface, the hardware decoder keeps rendering into nothing:
+        // audio plays on but the picture stays black after resume. So drop the video
+        // track and unbind the view now, and rebuild both in onForeground().
+        val track = runCatching { player.videoTrack }.getOrDefault(-1)
+        if (track >= 0) {
+            backgroundVideoTrack = track
+            runCatching { player.setVideoTrack(-1) }
+        }
+        attachedLayout?.let { layout ->
+            backgroundLayout = layout
+            player.detachViews()
+            attachedLayout = null
+        }
     }
 
     fun onForeground() {
         if (released) return
         playbackState.setPlaying(true)
+        backgroundLayout?.let { layout ->
+            backgroundLayout = null
+            if (attachedLayout == null) {
+                player.attachViews(layout, null, true, false)
+                attachedLayout = layout
+            }
+        }
+        if (backgroundVideoTrack >= 0) {
+            // Re-selecting the track restarts the video decoder on the fresh surface.
+            runCatching { player.setVideoTrack(backgroundVideoTrack) }
+            backgroundVideoTrack = -1
+        }
     }
 
     fun play() {

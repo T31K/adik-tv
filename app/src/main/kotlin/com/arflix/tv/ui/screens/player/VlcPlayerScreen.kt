@@ -170,7 +170,8 @@ fun VlcPlayerScreen(
     BackHandler {
         when {
             menuOpen -> menuOpen = false
-            controlsVisible && state.error == null -> controlsVisible = false
+            // While paused the screen says "Press BACK to return to main menu", so leave at once.
+            controlsVisible && state.error == null && state.isPlaying -> controlsVisible = false
             else -> currentOnBack()
         }
     }
@@ -339,8 +340,11 @@ private fun ControlsOverlay(
             )
         }
 
-        // Centre: ⟲10   ▶/❚❚   10⟳ (hidden while the spinner shows)
-        if (!state.isLoading) {
+        // Centre while paused: a big pause sign, "Paused", and what the two remote buttons do.
+        if (!state.isLoading && !state.isPlaying && !state.finished) {
+            PausedPanel(modifier = Modifier.align(Alignment.Center))
+        } else if (!state.isLoading) {
+            // Centre while playing: ⟲10   ▶/❚❚   10⟳ (hidden while the spinner shows)
             Row(
                 modifier = Modifier.align(Alignment.Center),
                 verticalAlignment = Alignment.CenterVertically,
@@ -440,6 +444,58 @@ private fun ControlsOverlay(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun PausedPanel(modifier: Modifier = Modifier) {
+    Column(modifier = modifier, horizontalAlignment = Alignment.CenterHorizontally) {
+        Box(
+            modifier = Modifier
+                .size(132.dp)
+                .clip(CircleShape)
+                .background(Color.Black.copy(alpha = 0.45f))
+                .border(4.dp, Color.White, CircleShape),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(Icons.Default.Pause, contentDescription = null, tint = Color.White, modifier = Modifier.size(88.dp))
+        }
+        Text(
+            text = "Paused",
+            color = Color.White,
+            fontSize = 40.sp,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.padding(top = 18.dp)
+        )
+        Row(
+            modifier = Modifier
+                .padding(top = 28.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(Color.Black.copy(alpha = 0.55f))
+                .padding(horizontal = 28.dp, vertical = 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(48.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            RemoteHint(text = "Press BACK to return to main menu") {
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null, tint = Color.Black, modifier = Modifier.size(26.dp))
+            }
+            RemoteHint(text = "Press OK to resume movie") {
+                Text("OK", color = Color.Black, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+            }
+        }
+    }
+}
+
+/** A white round "remote button" with a short instruction beside it. */
+@Composable
+private fun RemoteHint(text: String, key: @Composable () -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Box(
+            modifier = Modifier.size(44.dp).clip(CircleShape).background(Color.White),
+            contentAlignment = Alignment.Center
+        ) { key() }
+        Spacer(Modifier.width(14.dp))
+        Text(text = text, color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
     }
 }
 
