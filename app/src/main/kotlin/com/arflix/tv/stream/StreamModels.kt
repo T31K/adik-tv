@@ -8,7 +8,9 @@ data class PairRequestDto(
     @SerializedName("rsa_pub") val rsaPub: String,
     @SerializedName("ec_pub") val ecPub: String,
     @SerializedName("security_level") val securityLevel: String,
-    @SerializedName("attestation_chain") val attestationChain: List<String>
+    @SerializedName("attestation_chain") val attestationChain: List<String>,
+    // One-time pre-approval secret of a per-TV build (BuildConfig.STREAM_CLAIM); null otherwise.
+    @SerializedName("claim") val claim: String? = null
 )
 
 @Keep

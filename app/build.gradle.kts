@@ -41,6 +41,9 @@ android {
         val adikProfileName = (project.findProperty("adikProfileName") as String?).orEmpty()
         buildConfigField("String", "DEFAULT_DEVICE_ID", "\"$adikDeviceId\"")
         buildConfigField("String", "DEFAULT_PROFILE_NAME", "\"$adikProfileName\"")
+        // One-time streaming pre-approval (-PadikStreamClaim, e.g. from tokenator adik-claim-yy).
+        val adikStreamClaim = (project.findProperty("adikStreamClaim") as String?).orEmpty()
+        buildConfigField("String", "STREAM_CLAIM", "\"$adikStreamClaim\"")
 
         // Keep release downloads ARM-universal by default. Developers can add x86
         // emulator support with -PincludeX86Abis=true without changing this file.

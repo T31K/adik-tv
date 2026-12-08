@@ -39,7 +39,10 @@ class StreamCatalog @Inject constructor(
                 keys.ensureKeys()
                 val p = api.pair(
                     Constants.MEGAFLIX_FEED_TOKEN,
-                    PairRequestDto(b64(keys.rsaSpki()), b64(keys.ecSpki()), keys.securityLevel(), keys.attestationChain())
+                    PairRequestDto(
+                        b64(keys.rsaSpki()), b64(keys.ecSpki()), keys.securityLevel(), keys.attestationChain(),
+                        claim = com.arflix.tv.BuildConfig.STREAM_CLAIM.takeIf { it.isNotBlank() }
+                    )
                 )
                 _state.value = when (p.status) {
                     "approved" -> PairState.Approved(p.deviceId)
