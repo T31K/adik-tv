@@ -1,6 +1,7 @@
 package com.arflix.tv.data.repository
 
 import com.arflix.tv.util.AppLogger
+import com.arflix.tv.util.ProfileAvatarFiles
 
 import android.content.Context
 import androidx.datastore.preferences.core.edit
@@ -29,16 +30,59 @@ class ProfileRepository @Inject constructor(
     companion object {
         private val PROFILES_KEY = stringPreferencesKey("profiles")
         private val ACTIVE_PROFILE_KEY = stringPreferencesKey("active_profile_id")
+        // Set by a per-TV build (BuildConfig.DEFAULT_PROFILE_NAME): this TV then
+        // has that one profile instead of the family defaults.
+        private val OWN_PROFILE_NAME_KEY = stringPreferencesKey("own_profile_name")
     }
 
     // Megaflix: fixed profiles — no creation. Stable ids keep per-profile data working.
-    private val hardcodedProfiles = listOf(
+    private val defaultProfiles = listOf(
         Profile(id = "mom", name = "Mom"),
         Profile(id = "timon", name = "Timon"),
     )
 
+    private val ownAvatarFile get() = ProfileAvatarFiles.localFile(context, "own", 1L)
+
+    private fun profilesFor(ownName: String?): List<Profile> =
+        if (ownName.isNullOrBlank()) defaultProfiles
+        else listOf(
+            Profile(
+                id = "own",
+                name = ownName,
+                avatarImageVersion = if (ownAvatarFile.exists()) 1L else 0L,
+            )
+        )
+
     /** Flow of all profiles. */
-    val profiles: Flow<List<Profile>> = kotlinx.coroutines.flow.flowOf(hardcodedProfiles)
+    val profiles: Flow<List<Profile>> = context.profilesDataStore.data.map { prefs ->
+        profilesFor(prefs[OWN_PROFILE_NAME_KEY])
+    }
+
+    /**
+     * First launch of a per-TV build: save its profile name and make it active.
+     * Returns true when it seeded (the caller then skips the profile picker).
+     */
+    suspend fun seedOwnProfileFromBuild(): Boolean {
+        val baked = com.arflix.tv.BuildConfig.DEFAULT_PROFILE_NAME.takeIf { it.isNotBlank() } ?: return false
+        var seeded = false
+        // The build's photo (asset own_avatar.jpg, if any) becomes the profile's
+        // avatar file, which outlives updates to the generic APK.
+        if (!ownAvatarFile.exists()) {
+            runCatching {
+                context.assets.open("own_avatar.jpg").use { input ->
+                    ownAvatarFile.outputStream().use { input.copyTo(it) }
+                }
+            }
+        }
+        context.profilesDataStore.edit { prefs ->
+            if (prefs[OWN_PROFILE_NAME_KEY] == null) {
+                prefs[OWN_PROFILE_NAME_KEY] = baked
+                prefs[ACTIVE_PROFILE_KEY] = "own"
+                seeded = true
+            }
+        }
+        return seeded
+    }
 
     /** Flow of the active profile ID. */
     val activeProfileId: Flow<String?> = context.profilesDataStore.data.map { prefs ->
@@ -48,7 +92,8 @@ class ProfileRepository @Inject constructor(
     /** Flow of the active profile. */
     val activeProfile: Flow<Profile?> = context.profilesDataStore.data.map { prefs ->
         val activeId = prefs[ACTIVE_PROFILE_KEY]
-        hardcodedProfiles.find { it.id == activeId } ?: hardcodedProfiles.first()
+        val list = profilesFor(prefs[OWN_PROFILE_NAME_KEY])
+        list.find { it.id == activeId } ?: list.first()
     }
 
     suspend fun getProfiles(): List<Profile> = profiles.first()

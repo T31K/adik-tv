@@ -102,6 +102,12 @@ class DownloadStateStore @Inject constructor(
         }
     }
 
-    suspend fun getDeviceId(): String? =
-        context.downloadsDataStore.data.first()[deviceIdKey]
+    // A per-TV build carries its id in BuildConfig; it is saved on first read
+    // so the generic APK that later self-updates over it keeps the id.
+    suspend fun getDeviceId(): String? {
+        context.downloadsDataStore.data.first()[deviceIdKey]?.let { return it }
+        val baked = com.arflix.tv.BuildConfig.DEFAULT_DEVICE_ID.takeIf { it.isNotBlank() } ?: return null
+        setDeviceId(baked)
+        return baked
+    }
 }

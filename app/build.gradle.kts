@@ -34,6 +34,13 @@ android {
         versionName = "0.2.8-stream"
         buildConfigField("String", "GITHUB_OWNER", "\"T31K\"")
         buildConfigField("String", "GITHUB_REPO", "\"adik-tv\"")
+        // One-off per-TV builds (e.g. -PadikDeviceId=YY_47193_CC -PadikProfileName="Ying Yi"):
+        // seeded into DataStore on first launch, so later auto-updates to the
+        // generic APK keep them. Empty for the normal fleet APK.
+        val adikDeviceId = (project.findProperty("adikDeviceId") as String?).orEmpty()
+        val adikProfileName = (project.findProperty("adikProfileName") as String?).orEmpty()
+        buildConfigField("String", "DEFAULT_DEVICE_ID", "\"$adikDeviceId\"")
+        buildConfigField("String", "DEFAULT_PROFILE_NAME", "\"$adikProfileName\"")
 
         // Keep release downloads ARM-universal by default. Developers can add x86
         // emulator support with -PincludeX86Abis=true without changing this file.
@@ -60,6 +67,15 @@ android {
             dimension = "distribution"
             buildConfigField("Boolean", "SELF_UPDATE_ENABLED", "true")
         }
+    }
+
+    // Per-TV build photo (-PadikAvatar=/path/square.jpg): shipped as the asset
+    // own_avatar.jpg and copied to the profile's avatar file on first launch.
+    (project.findProperty("adikAvatar") as String?)?.takeIf { it.isNotBlank() }?.let { path ->
+        val dir = layout.buildDirectory.dir("generated/adikAvatar").get().asFile
+        dir.mkdirs()
+        file(path).copyTo(File(dir, "own_avatar.jpg"), overwrite = true)
+        sourceSets["main"].assets.srcDir(dir)
     }
 
     // Release signing: keystore.properties in the project root with

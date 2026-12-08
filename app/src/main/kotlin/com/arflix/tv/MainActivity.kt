@@ -69,6 +69,7 @@ import com.arflix.tv.ui.components.shouldShowBottomBar
 import com.arflix.tv.ui.startup.StartupViewModel
 import com.arflix.tv.ui.theme.ArflixTvTheme
 import com.arflix.tv.ui.theme.appBackgroundDark
+import androidx.datastore.preferences.core.edit
 import com.arflix.tv.util.ACCENT_COLOR_KEY
 import com.arflix.tv.util.DEVICE_MODE_OVERRIDE_KEY
 import com.arflix.tv.util.DeviceType
@@ -197,6 +198,10 @@ class MainActivity : ComponentActivity() {
             }.collectAsStateWithLifecycle(initialValue = null)
             var skipProfileSelection by remember { mutableStateOf<Boolean?>(null) }
             LaunchedEffect(Unit) {
+                // Per-TV build: one profile, so go straight to Home from now on.
+                if (profileRepository.get().seedOwnProfileFromBuild()) {
+                    this@MainActivity.settingsDataStore.edit { it[SKIP_PROFILE_SELECTION_KEY] = true }
+                }
                 val skipSelection =
                     this@MainActivity.settingsDataStore.data.first()[SKIP_PROFILE_SELECTION_KEY] ?: false
                 if (skipSelection) {
