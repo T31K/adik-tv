@@ -2,6 +2,7 @@ package com.arflix.tv.ui.screens.player
 
 import android.content.Context
 import android.net.Uri
+import android.os.Build
 import android.util.Log
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
@@ -171,7 +172,9 @@ class VlcPlayerViewModel @Inject constructor(
         subtitleDefaultApplied = false
         _uiState.update { it.copy(isLoading = true, error = null, finished = false) }
         val media = Media(libVlc, mediaUri)
-        media.setHWDecoderEnabled(hardware, false)
+        // libVLC doesn't recognise Allwinner boxes and would decode on the CPU (too slow
+        // for 1080p HEVC), so ask for MediaCodec there explicitly.
+        media.setHWDecoderEnabled(hardware, hardware && Build.HARDWARE.startsWith("sun"))
         if (streamId != null) media.addOption(":network-caching=3000")
         if (fromMs > 0L) media.addOption(":start-time=${fromMs / 1000.0}")
         player.setMedia(media)

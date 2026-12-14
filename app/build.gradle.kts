@@ -1,3 +1,4 @@
+import java.net.URI
 import java.util.Properties
 
 plugins {
@@ -12,6 +13,15 @@ plugins {
     id("com.google.android.libraries.mapsplatform.secrets-gradle-plugin")
     id("io.gitlab.arturbosch.detekt")
     kotlin("plugin.serialization")
+}
+
+// Our patched libVLC (Allwinner boxes hardware-decode 10-bit HEVC). AARs aren't kept in
+// git, so fetch it from the release once when it's missing.
+val libvlcAar = file("libs/libvlc-adik-3.6.5.aar")
+if (!libvlcAar.exists()) {
+    libvlcAar.parentFile.mkdirs()
+    URI("https://github.com/T31K/libvlc-adik/releases/download/v3.6.5-adik1/libvlc-adik-3.6.5.aar")
+        .toURL().openStream().use { input -> libvlcAar.outputStream().use { out -> input.copyTo(out) } }
 }
 
 val includeX86Abis = providers.gradleProperty("includeX86Abis")
@@ -264,7 +274,10 @@ dependencies {
     // libVLC: the only player. Plays any container/codec off the drive with
     // hardware decoding and automatic software fallback. 3.6.5's arm64 native
     // libs are 16 KB page-aligned (required: jniLibs.useLegacyPackaging=false).
-    implementation("org.videolan.android:libvlc-all:3.6.5")
+    // Our copy of libvlc-all 3.6.5 with one change: Allwinner boxes may hardware-decode
+    // 10-bit HEVC (github.com/T31K/libvlc-adik, release v3.6.5-adik1).
+    implementation(files("libs/libvlc-adik-3.6.5.aar"))
+    implementation("androidx.annotation:annotation:1.9.1")
 
     // Embedded BitTorrent engine (downloads feed items for the USB drive).
     implementation("org.libtorrent4j:libtorrent4j:2.1.0-35")
