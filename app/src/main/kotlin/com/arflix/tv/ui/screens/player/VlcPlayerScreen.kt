@@ -258,6 +258,12 @@ fun VlcPlayerScreen(
         )
         DisposableEffect(Unit) { onDispose { viewModel.detach() } }
 
+        val chromeShown = controlsVisible || pendingSeekMs != null || !state.isPlaying
+        if (state.error == null && !state.finished) {
+            val textNow = remember(viewModel) { { viewModel.subtitleTextNow() } }
+            SubtitleOverlay(textNow = textNow, style = viewModel.subtitleStyle, controlsVisible = chromeShown)
+        }
+
         if (state.isLoading && state.error == null) {
             CircularProgressIndicator(
                 modifier = Modifier.align(Alignment.Center).size(56.dp),
@@ -271,7 +277,7 @@ fun VlcPlayerScreen(
         }
 
         AnimatedVisibility(
-            visible = (controlsVisible || pendingSeekMs != null || !state.isPlaying) && state.error == null,
+            visible = chromeShown && state.error == null,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier.fillMaxSize()

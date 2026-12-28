@@ -45,6 +45,8 @@ data class PlayRequestDto(
 data class PlayResponseDto(
     @SerializedName("wrapped_ck") val wrappedCk: String = "",
     @SerializedName("url") val url: String = "",
+    /** Encrypted English subtitles ([SubtitleFile]); answers 404 when the movie has none. */
+    @SerializedName("sub_url") val subUrl: String? = null,
     @SerializedName("expires_at") val expiresAt: Long = 0,
     @SerializedName("movie_uuid") val movieUuid: String = "",
     @SerializedName("nonce_prefix") val noncePrefix: String = "",

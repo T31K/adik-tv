@@ -11,6 +11,9 @@ import java.io.IOException
 import javax.inject.Inject
 import javax.inject.Singleton
 
+/** A movie ready to play; [loadSubtitles] fetches its English subtitles (empty = it has none). */
+class OpenStream(val proxy: DecryptingProxy, val loadSubtitles: suspend () -> List<SubtitleCue>)
+
 /**
  * Opens a stream movie for playback: proves this TV's identity (signed nonce), receives the
  * movie key wrapped for this TV plus a 6 h presigned R2 URL, unwraps the key in Keystore and
@@ -26,7 +29,7 @@ class StreamSession @Inject constructor(
     // R2 reads: no disk cache and no logging interceptor (debug builds log headers, incl. the presigned URL).
     private val r2Http: OkHttpClient = http.newBuilder().cache(null).apply { interceptors().clear() }.build()
 
-    suspend fun open(id: String): DecryptingProxy = withContext(Dispatchers.IO) {
+    suspend fun open(id: String): OpenStream = withContext(Dispatchers.IO) {
         keys.ensureKeys()
         val first = play(id)
         val ck = keys.unwrap(b64d(first.wrappedCk))
@@ -41,9 +44,24 @@ class StreamSession @Inject constructor(
             // Presigned URL died (long pause > 6 h): ask for a fresh one, same key.
             r2Source(runBlocking { play(id) }.url)
         }
+        val subtitleKey = SubtitleFile.keyFrom(ck)
         ck.fill(0)
-        proxy
+        OpenStream(proxy) {
+            withContext(Dispatchers.IO) {
+                first.subUrl?.let { fetchSubtitles(it) }?.let { SubtitleFile.open(it, subtitleKey, header.movieUuid) }.orEmpty()
+            }
+        }
     }
+
+    /** The encrypted subtitle file, or null if this movie has none. */
+    private fun fetchSubtitles(url: String): ByteArray? =
+        r2Http.newCall(Request.Builder().url(url).build()).execute().use { res ->
+            when (res.code) {
+                200 -> res.body?.bytes()
+                404 -> null
+                else -> throw IOException("R2 subtitles HTTP ${res.code}")
+            }
+        }
 
     private suspend fun play(id: String): PlayResponseDto {
         val deviceId = keys.deviceId()

@@ -3,6 +3,7 @@ package com.arflix.tv.ui.screens.player
 import android.content.Context
 import android.net.Uri
 import android.os.Build
+import android.os.SystemClock
 import android.util.Log
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
@@ -12,9 +13,13 @@ import com.arflix.tv.data.repository.PlaybackProgressStore
 import com.arflix.tv.megaflix.MegaflixLibraryBuilder
 import com.arflix.tv.player.PlaybackState
 import com.arflix.tv.stream.DecryptingProxy
+import com.arflix.tv.stream.OpenStream
 import com.arflix.tv.stream.StreamEnd
 import com.arflix.tv.stream.StreamSession
 import com.arflix.tv.stream.StreamUris
+import com.arflix.tv.stream.SubtitleClock
+import com.arflix.tv.stream.SubtitleCue
+import com.arflix.tv.stream.SubtitleTimeline
 import com.arflix.tv.util.PlayerPrefs
 import com.arflix.tv.util.PlayerPrefsValues
 import kotlinx.coroutines.runBlocking
@@ -82,6 +87,11 @@ class VlcPlayerViewModel @Inject constructor(
     private var streamProxy: DecryptingProxy? = null
     private var streamProxyUrl: String? = null
 
+    // Our own English subtitles for a stream movie, drawn by SubtitleOverlay instead of VLC.
+    private var ownSubtitles: SubtitleTimeline? = null
+    private var ownSubtitlesOn = false
+    private val subtitleClock = SubtitleClock()
+
     private val showTitle: String = savedStateHandle.get<String>(ARG_TITLE).orEmpty()
     private val tmdbId: Int = savedStateHandle.get<Int>(ARG_TMDB_ID) ?: 0
     private val mediaType: MediaType =
@@ -98,6 +108,8 @@ class VlcPlayerViewModel @Inject constructor(
 
     // Tiny DataStore read (already cached after app start); options are fixed per LibVLC instance.
     private val prefs: PlayerPrefsValues = runBlocking(Dispatchers.IO) { PlayerPrefs.read(context) }
+    /** Size, colour and box from Settings, for SubtitleOverlay. */
+    val subtitleStyle: PlayerPrefsValues get() = prefs
     private val autoSubtitles: Boolean = prefs.subtitleLanguage.isNotBlank()
     private val libVlc: LibVLC = LibVLC(context, vlcOptions(prefs))
     private val player: MediaPlayer = MediaPlayer(libVlc)
@@ -150,15 +162,17 @@ class VlcPlayerViewModel @Inject constructor(
             // Stream movie: open the encrypted R2 stream through the localhost proxy, then play that.
             _uiState.update { it.copy(isLoading = true, error = null, finished = false) }
             viewModelScope.launch {
-                val proxy = runCatching { streamSession.open(streamId) }
+                val stream = runCatching { streamSession.open(streamId) }
                     .onFailure { Log.w(TAG, "stream open failed: ${it.javaClass.simpleName}: ${it.message}") }
                     .getOrNull()
-                if (proxy == null) {
+                if (stream == null) {
                     _uiState.update { it.copy(isLoading = false, error = "Streaming isn't available right now.") }
                     return@launch
                 }
+                val proxy = stream.proxy
                 if (released) { proxy.stop(); return@launch }
                 streamProxy = proxy
+                loadOwnSubtitles(stream)
                 streamProxyUrl = withContext(Dispatchers.IO) { proxy.start() }
                 startPlayback(fromMs, hardware)
             }
@@ -183,6 +197,31 @@ class VlcPlayerViewModel @Inject constructor(
         startProgressLoop()
     }
 
+    /** Fetches our own English subtitles next to the movie; the movie never waits for them. */
+    private fun loadOwnSubtitles(stream: OpenStream) {
+        viewModelScope.launch {
+            var cues: List<SubtitleCue>? = null
+            for (attempt in 1..3) {
+                cues = runCatching { stream.loadSubtitles() }
+                    .onFailure { Log.w(TAG, "subtitles failed (try $attempt): ${it.javaClass.simpleName}: ${it.message}") }
+                    .getOrNull()
+                if (cues != null) break
+                delay(2_000L * attempt)
+            }
+            // Gone, or another episode started meanwhile.
+            if (released || streamProxy !== stream.proxy || cues.isNullOrEmpty()) return@launch
+            ownSubtitles = SubtitleTimeline(cues)
+            if (!userPickedSubtitle && prefs.subtitleLanguage.lowercase() == "eng") ownSubtitlesOn = true
+            refreshTracks()
+        }
+    }
+
+    /** The subtitle to draw right now, or null. Called many times per second by the screen. */
+    fun subtitleTextNow(): String? {
+        if (!ownSubtitlesOn) return null
+        return ownSubtitles?.textAt(subtitleClock.at(SystemClock.elapsedRealtime(), _uiState.value.isPlaying))
+    }
+
     private fun onPlayerEvent(event: MediaPlayer.Event) {
         if (released) return
         when (event.type) {
@@ -198,7 +237,10 @@ class VlcPlayerViewModel @Inject constructor(
                 saveProgressAsync()
             }
             MediaPlayer.Event.Stopped -> _uiState.update { it.copy(isPlaying = false) }
-            MediaPlayer.Event.TimeChanged -> _uiState.update { it.copy(positionMs = event.timeChanged) }
+            MediaPlayer.Event.TimeChanged -> {
+                subtitleClock.report(event.timeChanged, SystemClock.elapsedRealtime())
+                _uiState.update { it.copy(positionMs = event.timeChanged) }
+            }
             MediaPlayer.Event.LengthChanged -> _uiState.update { it.copy(durationMs = event.lengthChanged) }
             MediaPlayer.Event.ESAdded, MediaPlayer.Event.ESDeleted, MediaPlayer.Event.ESSelected -> refreshTracks()
             MediaPlayer.Event.EndReached -> onEndReached()
@@ -248,10 +290,18 @@ class VlcPlayerViewModel @Inject constructor(
         val audio = withLabels(player.audioTracks.orEmpty()
             .filter { it.id >= 0 }
             .map { VlcTrack(it.id, it.name ?: "Track ${it.id}") })
-        val subs = withLabels(player.spuTracks.orEmpty()
+        val vlcSubs = player.spuTracks.orEmpty()
             .filter { it.id >= 0 }
-            .map { VlcTrack(it.id, it.name ?: "Subtitle ${it.id}") })
-        if (!subtitleDefaultApplied && !userPickedSubtitle && _uiState.value.isPlaying) {
+            .map { VlcTrack(it.id, it.name ?: "Subtitle ${it.id}") }
+        // Our checked English subtitles replace the file's own English tracks in the menu.
+        val subs = withLabels(
+            if (ownSubtitles == null) vlcSubs
+            else listOf(VlcTrack(OWN_SUBTITLE_ID, "English")) + vlcSubs.filterNot { "english" in it.name.lowercase() }
+        )
+        if (ownSubtitlesOn) {
+            // Ours are drawn by the app; VLC must not draw a second set underneath.
+            if (player.spuTrack >= 0) player.setSpuTrack(-1)
+        } else if (!subtitleDefaultApplied && !userPickedSubtitle && _uiState.value.isPlaying) {
             subtitleDefaultApplied = true
             if (!autoSubtitles) {
                 // Subtitles turned off in Settings.
@@ -259,7 +309,7 @@ class VlcPlayerViewModel @Inject constructor(
             } else {
                 // VLC grabs the first track in the language, which is often a
                 // "Forced" track (foreign-language lines only). Prefer the full one.
-                bestSubtitleTrack(subs)?.let { if (it != player.spuTrack) player.setSpuTrack(it) }
+                bestSubtitleTrack(vlcSubs)?.let { if (it != player.spuTrack) player.setSpuTrack(it) }
             }
         }
         _uiState.update {
@@ -267,7 +317,7 @@ class VlcPlayerViewModel @Inject constructor(
                 audioTracks = audio,
                 subtitleTracks = subs,
                 selectedAudioId = player.audioTrack,
-                selectedSubtitleId = player.spuTrack,
+                selectedSubtitleId = if (ownSubtitlesOn) OWN_SUBTITLE_ID else player.spuTrack,
                 hasNextEpisode = nextEpisode() != null
             )
         }
@@ -356,6 +406,7 @@ class VlcPlayerViewModel @Inject constructor(
         val duration = _uiState.value.durationMs
         val clamped = if (duration > 0L) targetMs.coerceIn(0L, (duration - 1_000L).coerceAtLeast(0L)) else targetMs.coerceAtLeast(0L)
         player.setTime(clamped, false)
+        subtitleClock.report(clamped, SystemClock.elapsedRealtime())
         _uiState.update { it.copy(positionMs = clamped) }
     }
 
@@ -368,8 +419,9 @@ class VlcPlayerViewModel @Inject constructor(
     fun selectSubtitleTrack(id: Int) {
         if (released) return
         userPickedSubtitle = true
-        player.setSpuTrack(id)
-        _uiState.update { it.copy(selectedSubtitleId = player.spuTrack) }
+        ownSubtitlesOn = id == OWN_SUBTITLE_ID
+        player.setSpuTrack(if (ownSubtitlesOn) -1 else id)
+        _uiState.update { it.copy(selectedSubtitleId = if (ownSubtitlesOn) OWN_SUBTITLE_ID else player.spuTrack) }
     }
 
     fun playNextEpisode() {
@@ -391,6 +443,8 @@ class VlcPlayerViewModel @Inject constructor(
         streamProxy?.stop()
         streamProxy = null
         streamProxyUrl = null
+        ownSubtitles = null
+        ownSubtitlesOn = false
         startPositionMs = -1L
         softwareRetryDone = false
         _uiState.value = VlcPlayerUiState(title = showTitle, subtitle = episodeLabel(), isSeries = true)
@@ -481,6 +535,9 @@ class VlcPlayerViewModel @Inject constructor(
 
     companion object {
         private const val TAG = "VlcPlayer"
+
+        /** Menu id of our own subtitles; VLC's track ids are small numbers. */
+        private const val OWN_SUBTITLE_ID = Int.MAX_VALUE
         private const val PROGRESS_SAVE_INTERVAL_MS = 3_000L
 
         const val ARG_URI = "uri"
