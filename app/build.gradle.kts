@@ -40,8 +40,8 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         minSdk = 23
         targetSdk = 36
-        versionCode = 24
-        versionName = "0.2.9-stream"
+        versionCode = 25
+        versionName = "0.3.0-stream"
         buildConfigField("String", "GITHUB_OWNER", "\"T31K\"")
         buildConfigField("String", "GITHUB_REPO", "\"adik-tv\"")
         // One-off per-TV builds (e.g. -PadikDeviceId=YY_47193_CC -PadikProfileName="Ying Yi"):

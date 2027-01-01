@@ -48,9 +48,17 @@ class MegaflixLibraryBuilder @Inject constructor(
     @Volatile private var movieCacheFeed: List<FeedItemDto>? = null
     @Volatile private var movieCacheStream: List<com.arflix.tv.stream.StreamMovieDto>? = null
 
-    /** Synchronous per-episode file lookup for the player. Null if not downloaded. */
+    /** Synchronous per-episode lookup for the player: the drive copy, else the stream. Null if neither. */
     fun cachedEpisodePath(tmdbId: Int, season: Int, episode: Int): String? =
         episodePathCache[Triple(tmdbId, season, episode)]
+            ?: streamCatalog.episodes.value
+                .firstOrNull { it.tmdbId == tmdbId && it.season == season && it.episode == episode }
+                ?.let { streamUri(it.id) }
+
+    /** (season, episode) of every episode of a show this TV can play; empty for shows it has none of. */
+    fun playableEpisodes(tmdbId: Int): Set<Pair<Int, Int>> =
+        episodePathCache.keys.filter { it.first == tmdbId }.map { it.second to it.third }.toSet() +
+            streamCatalog.episodes.value.filter { it.tmdbId == tmdbId }.map { it.season to it.episode }
 
     /** Synchronous movie file lookup (restores detail-screen localUri). Null if not downloaded. */
     fun cachedMoviePath(tmdbId: Int): String? = moviePathCache[tmdbId]
@@ -92,26 +100,27 @@ class MegaflixLibraryBuilder @Inject constructor(
 
         val wanted = feed.filter { filter == null || typeOf(it) == filter }
             .filterNot { typeOf(it) == MediaType.MOVIE && it.tmdbId in streamIds }
-        val includeStream = filter == null || filter == MediaType.MOVIE
+        val includeMovies = filter == null || filter == MediaType.MOVIE
+        val includeShows = filter == null || filter == MediaType.TV
+        // One card per show, whether its episodes come from the drive, the stream or both.
+        val driveShows = wanted.filter { typeOf(it) == MediaType.TV }.groupBy { it.tmdbId }
+        val streamShows = streamCatalog.episodes.value.filter { it.tmdbId > 0 }.groupBy { it.tmdbId }
 
         val result = coroutineScope {
             val gate = Semaphore(6)
-            if (filter == MediaType.TV) {
-                // Group episode rows into one card per show.
-                wanted.groupBy { it.tmdbId }.map { (tmdbId, rows) ->
-                    async { gate.withPermit { buildShowItem(tmdbId, rows, records) } }
-                }.awaitAll()
-            } else {
-                // Movies as-is (+ stream movies), series grouped by show when unfiltered.
-                val movies = wanted.filter { typeOf(it) == MediaType.MOVIE }
-                    .map { item -> async { gate.withPermit { buildMovieItem(item, records[item.id]) } } }
-                val streams = if (includeStream) streamOnly.map { s -> async { gate.withPermit { buildStreamItem(s) } } } else emptyList()
-                val shows = if (filter == null) {
-                    wanted.filter { typeOf(it) == MediaType.TV }.groupBy { it.tmdbId }
-                        .map { (tmdbId, rows) -> async { gate.withPermit { buildShowItem(tmdbId, rows, records) } } }
-                } else emptyList()
-                (movies + streams + shows).awaitAll()
-            }
+            val movies = wanted.filter { typeOf(it) == MediaType.MOVIE }
+                .map { item -> async { gate.withPermit { buildMovieItem(item, records[item.id]) } } }
+            val streams = if (includeMovies) streamOnly.map { s -> async { gate.withPermit { buildStreamItem(s) } } } else emptyList()
+            val shows = if (includeShows) {
+                (driveShows.keys + streamShows.keys).map { tmdbId ->
+                    async {
+                        gate.withPermit {
+                            buildShowItem(tmdbId, driveShows[tmdbId].orEmpty(), records, streamShows[tmdbId]?.first()?.title)
+                        }
+                    }
+                }
+            } else emptyList()
+            (movies + streams + shows).awaitAll()
         }
         if (filter == MediaType.MOVIE) {
             movieCache = result
@@ -163,16 +172,22 @@ class MegaflixLibraryBuilder @Inject constructor(
             MediaItem(id = tmdbId, title = fallbackTitle, overview = fallbackOverview.orEmpty(), mediaType = MediaType.MOVIE)
         }
 
-    private suspend fun buildShowItem(tmdbId: Int, rows: List<FeedItemDto>, records: Map<String, DownloadRecord>): MediaItem {
+    /** [streamTitle] is non-null when the show has stream episodes. */
+    private suspend fun buildShowItem(
+        tmdbId: Int,
+        rows: List<FeedItemDto>,
+        records: Map<String, DownloadRecord>,
+        streamTitle: String?
+    ): MediaItem {
         val statuses = rows.map { records[it.id]?.status ?: DownloadStatus.COMING_SOON }
-        // Show is enterable/READY as soon as any episode is on the drive.
+        // Show is enterable/READY as soon as any episode can be played.
         val showStatus = when {
-            statuses.any { it == DownloadStatus.READY } -> DownloadStatus.READY
+            streamTitle != null || statuses.any { it == DownloadStatus.READY } -> DownloadStatus.READY
             statuses.any { it == DownloadStatus.DOWNLOADING } -> DownloadStatus.DOWNLOADING
             statuses.any { it == DownloadStatus.FAILED } -> DownloadStatus.FAILED
             else -> DownloadStatus.COMING_SOON
         }
-        val fallbackTitle = rows.firstOrNull()?.title ?: "Unknown"
+        val fallbackTitle = rows.firstOrNull()?.title ?: streamTitle ?: "Unknown"
         val base = runCatching {
             val d = tmdbApi.getTvDetails(tmdbId, apiKey)
             MediaItem(

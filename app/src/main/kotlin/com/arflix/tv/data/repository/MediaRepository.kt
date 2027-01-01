@@ -310,14 +310,15 @@ class MediaRepository @Inject constructor(
                 seasonEpisodesCache[cacheKey] = CacheEntry(it, System.currentTimeMillis())
             }
         }
+        val playable = onlyPlayable(tvId, episodes)
         val watched = runCatching {
             playbackProgressStore.episodesFor(tvId)
                 .filter { it.watched && it.season != null && it.episode != null }
                 .map { it.season!! to it.episode!! }
                 .toSet()
         }.getOrDefault(emptySet())
-        if (watched.isEmpty()) return episodes
-        return episodes.map { ep ->
+        if (watched.isEmpty()) return playable
+        return playable.map { ep ->
             if ((ep.seasonNumber to ep.episodeNumber) in watched) ep.copy(isWatched = true) else ep
         }
     }
@@ -459,7 +460,23 @@ class MediaRepository @Inject constructor(
 
     /** Instant synchronous peek into the in-memory season episodes cache. */
     fun peekCachedSeasonEpisodes(tvId: Int, seasonNumber: Int): List<Episode>? =
-        getFromCache(seasonEpisodesCache, "tv_${tvId}_season_$seasonNumber")
+        getFromCache(seasonEpisodesCache, "tv_${tvId}_season_$seasonNumber")?.let { onlyPlayable(tvId, it) }
+
+    // TMDB knows every episode; a show in the library offers only the ones this TV can play.
+    // Filtered on the way out of the cache, so a new upload shows up straight away.
+    private fun onlyPlayable(tvId: Int, episodes: List<Episode>): List<Episode> {
+        val playable = megaflixLibrary.playableEpisodes(tvId)
+        return if (playable.isEmpty()) episodes
+        else episodes.filter { (it.seasonNumber to it.episodeNumber) in playable }
+    }
+
+    /** How many season tabs to show: up to the last season with a playable episode. */
+    fun playableSeasonCount(tvId: Int, tmdbCount: Int): Int =
+        megaflixLibrary.playableEpisodes(tvId).maxOfOrNull { it.first } ?: tmdbCount
+
+    /** The season a show opens on. */
+    fun firstPlayableSeason(tvId: Int): Int =
+        megaflixLibrary.playableEpisodes(tvId).minOfOrNull { it.first } ?: 1
 
     /** YouTube trailer key. */
     suspend fun getTrailerKey(mediaType: MediaType, mediaId: Int): String? {

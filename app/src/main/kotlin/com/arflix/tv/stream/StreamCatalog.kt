@@ -29,12 +29,15 @@ class StreamCatalog @Inject constructor(
     private val _movies = MutableStateFlow<List<StreamMovieDto>>(emptyList())
     val movies: StateFlow<List<StreamMovieDto>> = _movies.asStateFlow()
 
+    private val _episodes = MutableStateFlow<List<StreamEpisodeDto>>(emptyList())
+    val episodes: StateFlow<List<StreamEpisodeDto>> = _episodes.asStateFlow()
+
     private val mutex = Mutex()
 
-    /** Pair (idempotent), then fetch the movie list once approved. Returns true if the list changed. */
+    /** Pair (idempotent), then fetch the movie and episode lists once approved. Returns true if either changed. */
     suspend fun refresh(): Boolean = withContext(Dispatchers.IO) {
         mutex.withLock {
-            val before = _movies.value
+            val before = _movies.value to _episodes.value
             runCatching {
                 keys.ensureKeys()
                 val p = api.pair(
@@ -52,15 +55,18 @@ class StreamCatalog @Inject constructor(
                 if (p.status == "approved") {
                     val nonce = api.challenge(Constants.MEGAFLIX_FEED_TOKEN, p.deviceId).nonce
                     val sig = b64(keys.sign("$nonce:movies".toByteArray()))
-                    _movies.value = api.movies(Constants.MEGAFLIX_FEED_TOKEN, p.deviceId, nonce, sig).items
+                    val list = api.movies(Constants.MEGAFLIX_FEED_TOKEN, p.deviceId, nonce, sig)
+                    _movies.value = list.items
+                    _episodes.value = list.episodes.orEmpty()
                 } else {
                     _movies.value = emptyList()
+                    _episodes.value = emptyList()
                 }
             }.onFailure {
                 Log.w(TAG, "refresh failed: ${it.javaClass.simpleName}: ${it.message}")
                 if (_state.value is PairState.Unknown) _state.value = PairState.Failed(it.javaClass.simpleName)
             }
-            _movies.value != before
+            (_movies.value to _episodes.value) != before
         }
     }
 

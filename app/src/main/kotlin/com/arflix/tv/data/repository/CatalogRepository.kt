@@ -93,9 +93,14 @@ class CatalogRepository @Inject constructor(
             }.onFailure {
                 AppLogger.w("CatalogRepository", "rows endpoint failed, using default rows: ${it.message}")
             }.getOrNull()?.takeIf { it.isNotEmpty() }
-            (fetched ?: defaultRows).also { cachedFeedRows = it }
+            withTvRow(fetched ?: defaultRows).also { cachedFeedRows = it }
         }
     }
+
+    /** The server's row list predates TV shows: slot that row in second. It stays off Home while empty. */
+    private fun withTvRow(rows: List<CatalogConfig>): List<CatalogConfig> =
+        if (rows.any { it.id == "local_tv" }) rows
+        else rows.take(1) + row("local_tv", "TV Shows") + rows.drop(1)
 
     private suspend fun activeProfileId(): String {
         return profileManager.getProfileIdSync()

@@ -31,8 +31,22 @@ data class StreamMovieDto(
     @SerializedName("plaintext_size") val plaintextSize: Long = 0
 )
 
+/** One uploaded TV episode; [tmdbId] and [title] are the show's. */
 @Keep
-data class StreamMoviesDto(@SerializedName("items") val items: List<StreamMovieDto> = emptyList())
+data class StreamEpisodeDto(
+    @SerializedName("id") val id: String = "",
+    @SerializedName("tmdb_id") val tmdbId: Int = 0,
+    @SerializedName("title") val title: String = "",
+    @SerializedName("season") val season: Int = 0,
+    @SerializedName("episode") val episode: Int = 0
+)
+
+@Keep
+data class StreamMoviesDto(
+    @SerializedName("items") val items: List<StreamMovieDto> = emptyList(),
+    // Null from a server without TV support (Gson skips the default).
+    @SerializedName("episodes") val episodes: List<StreamEpisodeDto>? = null
+)
 
 @Keep
 data class PlayRequestDto(

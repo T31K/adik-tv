@@ -233,7 +233,8 @@ class DetailsViewModel @Inject constructor(
                 val playedIdentity = lastPlayedIdentity?.takeIf { lastPlayedMediaId == mediaId }
                 val targetSeason = if (reentry) playedIdentity?.tmdbSeason else initialSeason
                 val targetEpisode = if (reentry) playedIdentity?.tmdbEpisode else initialEpisode
-                val seasonToLoad = if (reentry) previousState.currentSeason else targetSeason ?: 1
+                val seasonToLoad = if (reentry) previousState.currentSeason else targetSeason
+                    ?: if (mediaType == MediaType.TV) mediaRepository.firstPlayableSeason(mediaId) else 1
                 val hasExplicitEpisodeTarget = mediaType == MediaType.TV && targetSeason != null && targetEpisode != null
 
                 val cachedFullItem = mediaRepository.getCachedFullItem(mediaType, mediaId)
@@ -249,9 +250,12 @@ class DetailsViewModel @Inject constructor(
                         ?: previousState.episodes.takeIf { previousMatches && previousState.currentSeason == seasonToLoad }
                 } else null
                 val cachedTotalSeasons = if (mediaType == MediaType.TV) {
-                    cachedFullItem?.totalEpisodes?.coerceAtLeast(1)
-                        ?: previousState.totalSeasons.takeIf { previousMatches && !previousState.isLoading }
-                        ?: 1
+                    mediaRepository.playableSeasonCount(
+                        mediaId,
+                        cachedFullItem?.totalEpisodes?.coerceAtLeast(1)
+                            ?: previousState.totalSeasons.takeIf { previousMatches && !previousState.isLoading }
+                            ?: 1
+                    )
                 } else {
                     1
                 }
@@ -339,12 +343,14 @@ class DetailsViewModel @Inject constructor(
                 val mergedItem = mergeItem(item, initialItem).let { m ->
                     // Megaflix: metadata re-fetch by TMDB id drops localUri; restore it
                     // from the local library so Play knows this is a local file.
-                    val localUri = m.localUri ?: mediaRepository.localUriForId(mediaId)
+                    // Movies only: a show's TMDB id can equal some movie's.
+                    val localUri = m.localUri
+                        ?: if (mediaType == MediaType.MOVIE) mediaRepository.localUriForId(mediaId) else null
                     if (localUri != null) m.copy(localUri = localUri) else m
                 }
                 val hasTrustedTvDetails = mediaType != MediaType.TV || loadedItem != null || cachedFullItem != null
                 val resolvedTotalSeasons = if (mediaType == MediaType.TV && hasTrustedTvDetails) {
-                    mergedItem.totalEpisodes?.coerceAtLeast(1) ?: 1
+                    mediaRepository.playableSeasonCount(mediaId, mergedItem.totalEpisodes?.coerceAtLeast(1) ?: 1)
                 } else {
                     1
                 }
@@ -860,7 +866,9 @@ class DetailsViewModel @Inject constructor(
             val watched = watchedEpisodes
             val progressMap = mutableMapOf<Int, Pair<Int, Int>>()
             val aired = mutableListOf<Pair<Int, Int>>()
-            for (seasonNum in seasonNumbers) {
+            // Seasons past the last playable one would come back as empty tabs.
+            val lastSeason = mediaRepository.playableSeasonCount(tmdbId, Int.MAX_VALUE)
+            for (seasonNum in seasonNumbers.filter { it <= lastSeason }) {
                 val episodes = try {
                     mediaRepository.getSeasonEpisodes(tmdbId, seasonNum)
                 } catch (e: CancellationException) {

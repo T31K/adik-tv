@@ -4,7 +4,9 @@ import com.arflix.tv.data.api.TmdbApi
 import com.arflix.tv.data.api.TmdbMovieDetails
 import com.arflix.tv.data.model.DownloadStatus
 import com.arflix.tv.data.model.MediaType
+import com.arflix.tv.data.api.TmdbTvDetails
 import com.arflix.tv.stream.StreamCatalog
+import com.arflix.tv.stream.StreamEpisodeDto
 import com.arflix.tv.stream.StreamMovieDto
 import com.google.common.truth.Truth.assertThat
 import io.mockk.coEvery
@@ -19,7 +21,11 @@ class MegaflixLibraryBuilderTest {
     private val store = mockk<DownloadStateStore>()
     private val tmdb = mockk<TmdbApi>()
     private val streamMovies = MutableStateFlow<List<StreamMovieDto>>(emptyList())
-    private val stream = mockk<StreamCatalog>().also { every { it.movies } returns streamMovies }
+    private val streamEpisodes = MutableStateFlow<List<StreamEpisodeDto>>(emptyList())
+    private val stream = mockk<StreamCatalog>().also {
+        every { it.movies } returns streamMovies
+        every { it.episodes } returns streamEpisodes
+    }
 
     private fun MegaflixLibraryBuilder(sync: MegaflixSyncManager, store: DownloadStateStore, tmdb: TmdbApi) =
         com.arflix.tv.megaflix.MegaflixLibraryBuilder(sync, store, tmdb, stream)
@@ -101,6 +107,59 @@ class MegaflixLibraryBuilderTest {
 
         assertThat(items).hasSize(1)
         assertThat(items.single().localUri).isEqualTo("file:///drive/ds.mkv") // the drive copy wins
+    }
+
+    private fun streamEpisode(season: Int, episode: Int, tmdbId: Int = 777) = StreamEpisodeDto(
+        id = "show${tmdbId}_s${season}e$episode", tmdbId = tmdbId, title = "Test Show", season = season, episode = episode
+    )
+
+    @Test
+    fun streamEpisodesBecomeOneReadyShowCardAndEachEpisodeResolvesToItsStream() = runTest {
+        every { sync.feedItems } returns MutableStateFlow(emptyList())
+        coEvery { store.all() } returns emptyMap()
+        coEvery { tmdb.getTvDetails(777, any(), any(), any()) } returns TmdbTvDetails(id = 777, name = "Test Show (TMDB)")
+        streamEpisodes.value = listOf(streamEpisode(1, 1), streamEpisode(1, 2), streamEpisode(2, 1))
+
+        val builder = MegaflixLibraryBuilder(sync, store, tmdb)
+        val show = builder.libraryItems(MediaType.TV).single()
+
+        assertThat(show.id).isEqualTo(777)
+        assertThat(show.title).isEqualTo("Test Show (TMDB)")
+        assertThat(show.mediaType).isEqualTo(MediaType.TV)
+        assertThat(show.downloadStatus).isEqualTo(DownloadStatus.READY)
+        assertThat(show.localUri).isNull()
+        assertThat(builder.cachedEpisodePath(777, 1, 2)).isEqualTo("adikstream://show777_s1e2")
+        assertThat(builder.cachedEpisodePath(777, 1, 3)).isNull()
+        assertThat(builder.playableEpisodes(777)).containsExactly(1 to 1, 1 to 2, 2 to 1)
+        assertThat(builder.playableEpisodes(778)).isEmpty()
+    }
+
+    @Test
+    fun streamShowsStayOutOfTheMovieRows() = runTest {
+        every { sync.feedItems } returns MutableStateFlow(emptyList())
+        coEvery { store.all() } returns emptyMap()
+        coEvery { tmdb.getTvDetails(any(), any(), any(), any()) } throws RuntimeException("offline")
+        streamEpisodes.value = listOf(streamEpisode(1, 1))
+
+        val builder = MegaflixLibraryBuilder(sync, store, tmdb)
+
+        assertThat(builder.libraryItems(MediaType.MOVIE)).isEmpty()
+        assertThat(builder.libraryItems(null).single().title).isEqualTo("Test Show") // TMDB down → stream title
+    }
+
+    @Test
+    fun aNewEpisodeIsPlayableAfterTheNextTvRowBuild() = runTest {
+        every { sync.feedItems } returns MutableStateFlow(emptyList())
+        coEvery { store.all() } returns emptyMap()
+        coEvery { tmdb.getTvDetails(any(), any(), any(), any()) } throws RuntimeException("offline")
+        streamEpisodes.value = listOf(streamEpisode(1, 1))
+        val builder = MegaflixLibraryBuilder(sync, store, tmdb)
+        builder.libraryItems(MediaType.TV)
+
+        streamEpisodes.value = listOf(streamEpisode(1, 1), streamEpisode(1, 2))
+        builder.libraryItems(MediaType.TV)
+
+        assertThat(builder.cachedEpisodePath(777, 1, 2)).isEqualTo("adikstream://show777_s1e2")
     }
 
     @Test
